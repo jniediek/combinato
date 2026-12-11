@@ -39,6 +39,69 @@ def delfunc(obj):
             del obj[0]
 
 
+# LEAK-DEBUG start: temporary instrumentation for the redraw slowdown
+# (Changes.md #2). Remove this block and every line marked LEAK-DEBUG.
+import weakref  # LEAK-DEBUG
+_LEAK_CANVASES = weakref.WeakSet()  # LEAK-DEBUG: all combinato canvases
+_LEAK_COUNTERS = {'updateInfo': 0, 'mark': 0}  # LEAK-DEBUG: handler entries
+_LEAK_KEYS = ('children', 'lines', 'images', 'collections', 'texts')
+
+
+def _rss_mb():  # LEAK-DEBUG
+    """resident memory of this process in MB (Linux only)"""
+    try:
+        with open('/proc/self/status') as fid:
+            for line in fid:
+                if line.startswith('VmRSS:'):
+                    return int(line.split()[1]) / 1024.
+    except (OSError, ValueError, IndexError):
+        pass
+    return float('nan')
+
+
+def leak_stats():  # LEAK-DEBUG
+    """
+    collect figure/artist/widget counts, handler counters and memory
+    """
+    from PyQt5.QtWidgets import QApplication
+    figures = {}
+    for canvas in list(_LEAK_CANVASES):
+        figures[type(canvas).__name__] = [
+            {'children': len(ax.get_children()),
+             'lines': len(ax.lines),
+             'images': len(ax.images),
+             'collections': len(ax.collections),
+             'texts': len(ax.texts)} for ax in canvas.fig.get_axes()]
+    app = QApplication.instance()
+    return {'pyplot_figures': len(mpl.get_fignums()),
+            'figures': figures,
+            'widgets': len(app.allWidgets()) if app is not None else 0,
+            'counters': dict(_LEAK_COUNTERS),
+            'rss_mb': _rss_mb()}
+
+
+def debug_leak_stats(where):  # LEAK-DEBUG
+    """
+    log leak_stats() as one DEBUG line.
+    per axis: children/lines/images/collections/texts
+    """
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+    stats = leak_stats()
+    parts = []
+    for name, axes in sorted(stats['figures'].items()):
+        totals = [sum(ax[k] for ax in axes) for k in _LEAK_KEYS]
+        per_axis = ' '.join('/'.join(str(ax[k]) for k in _LEAK_KEYS)
+                            for ax in axes)
+        parts.append('{} total={} axes=[{}]'.format(
+            name, '/'.join(str(t) for t in totals), per_axis))
+    logger.debug('LEAK-DEBUG %s: pyplot_figs=%d widgets=%d counters=%s '
+                 'rss=%.0f MB | %s', where, stats['pyplot_figures'],
+                 stats['widgets'], stats['counters'], stats['rss_mb'],
+                 ' | '.join(parts))
+# LEAK-DEBUG end
+
+
 class MplCanvas(FigureCanvas):
     """
     standard canvas for matplotlib figures
@@ -52,6 +115,7 @@ class MplCanvas(FigureCanvas):
 
         self.updateGeometry()
         self.fig.patch.set_color(rgb)
+        _LEAK_CANVASES.add(self)  # LEAK-DEBUG
 
     def setFixedSize(self):
         self.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
@@ -190,12 +254,14 @@ class GroupOverviewFigure(MplCanvas):
                    self.maxDistrAx.patches,
                    self.maxDistrAx.lines]
 
-        map(delfunc, objects)
+        for obj in objects:
+            delfunc(obj)
 
     def updateInfo(self, group):
         """
         plots info for the currently selected group
         """
+        _LEAK_COUNTERS['updateInfo'] += 1  # LEAK-DEBUG
         t1 = time.time()
         self.deletePlots()
         self.additionalIsiPatches = []
@@ -313,11 +379,13 @@ class GroupOverviewFigure(MplCanvas):
 
         t2 = time.time()
         logger.debug('Update time: %.0f ms', (t2 - t1) * 1000)
+        debug_leak_stats('updateInfo')  # LEAK-DEBUG
 
     def mark(self, index, histdata=None):
         """
         draws current data in red
         """
+        _LEAK_COUNTERS['mark'] += 1  # LEAK-DEBUG
         for ax in (self.meanAx, self.overTimeAx):
             lines = ax.get_lines()
             for i, l in enumerate(lines):
@@ -365,7 +433,7 @@ class ComparisonFigure(MplCanvas):
 
         if lags.any():
             # ax = self.fig.add_subplot(1, 1, 1)
-            lags_plot = self.fig.add_axes((.05, .05, .9, .9))
+            lags_plot = self.fig.add_axes((.05, .1, .9, .85))
 
             # calculate the bins
             greater_len = max(len(times1), len(times2))
@@ -373,11 +441,36 @@ class ComparisonFigure(MplCanvas):
             # plot it
             bins = np.linspace(-lag, lag, min(2*lag, max(2*lag, np.sqrt(greater_len))))
             hist_data, _ = np.histogram(lags, bins)
+            # align='edge': bars start at their left bin edge instead of
+            # being centred on it (was shifted by half a bin)
             lags_plot.bar(bins[:-1], hist_data, linewidth=.1,
-                width=(bins[1]-bins[0])) #, histtype=options['histtype'])
-            bigleg = bins[hist_data.argmax()]
+                width=(bins[1]-bins[0]), align='edge')
+            bin_centers = (bins[:-1] + bins[1:]) / 2
+            bigleg = bin_centers[hist_data.argmax()]
             lags_plot.text(bigleg,
                 hist_data.max(), '{:.0f} ms'.format(bigleg), va='bottom')
+
+            # left/right comparison: lag = time(group1) - time(group2)
+            n_left = int(np.sum(lags < 0))
+            n_right = int(np.sum(lags > 0))
+            n_lr = n_left + n_right
+            asym = (n_right - n_left) / n_lr if n_lr else 0.
+            try:
+                from scipy.stats import binomtest
+                p_val = binomtest(n_right, n_lr, .5).pvalue if n_lr else 1.
+            except ImportError:
+                from scipy.stats import binom_test
+                p_val = binom_test(n_right, n_lr, .5) if n_lr else 1.
+            lags_plot.text(.5, .98,
+                '{0} before {1} (left): {2}   |   {0} after {1} (right): {3}\n'
+                'asymmetry {4:+.2f}   (binomial p = {5:.3g})'.format(
+                    group1.name, group2.name, n_left, n_right, asym, p_val),
+                transform=lags_plot.transAxes, ha='center', va='top')
+            lags_plot.axvline(0, color='k', linewidth=.5)
+            lags_plot.set_xlabel(
+                'lag (ms) = time of group {} spike - time of group {} spike'.format(
+                    group1.name, group2.name))
+            lags_plot.set_ylabel('spike pairs per bin')
             lags_plot.set_ylim((0, hist_data.max()*1.3))
             x = None
             this_max  = 0
@@ -508,3 +601,125 @@ class AllGroupsFigure(MplCanvas):
                               transform=ax.transAxes))
 
         self.draw()
+
+
+class AllCorrelogramsFigure(MplCanvas):
+    """
+    cross-correlograms of all pairs of groups in one grid (Changes.md #3).
+    Computed only on request, because it is slow for many groups.
+    """
+    lag = 50  # ms, same as ComparisonFigure
+    cell_px = 70  # minimum size of one cell; the tab scrolls if needed
+
+    def __init__(self, parent, width=5, height=5):
+        super(AllCorrelogramsFigure, self).__init__(parent, width, height)
+        # merging by clicking a cell (Changes.md #3): axes -> (group, group);
+        # merge_callback(group1, group2) is set by sorter.py
+        self.cell_pairs = {}
+        self.merge_callback = None
+        self.mpl_connect('button_press_event', self._on_click)
+        self.clear_plots()
+
+    def _on_click(self, event):
+        """
+        left click on a cell: ask sorter.py to merge the cell's two groups
+        """
+        if event.button != 1 or self.merge_callback is None:
+            return
+        pair = self.cell_pairs.get(event.inaxes)
+        if pair is not None:
+            self.merge_callback(*pair)
+
+    def clear_plots(self, message='Click "Compute correlograms" to plot all groups'):
+        self.cell_pairs = {}
+        self.fig.clf()
+        self.setMinimumSize(0, 0)
+        self.fig.text(.5, .5, message, ha='center', va='center')
+        self.draw()
+
+    def _lags(self, times1, times2):
+        """
+        lags (ms) = time of group 1 spike - time of group 2 spike,
+        or None if there is nothing to plot
+        """
+        if not len(times1) or not len(times2):
+            return None
+        try:
+            lags = cross_correlogram(times1, times2, self.lag, False)
+        except ValueError:
+            # cross_correlogram fails when no spike pairs fall within
+            # the lag window; treat that as "no data"
+            return None
+        return lags if len(lags) else None
+
+    def plot_all(self, groups):
+        """
+        groups: list of groups in display order.
+        Upper triangle of pairs: row = group i, column = group j > i.
+        """
+        t1 = time.time()
+        lag = self.lag
+        self.cell_pairs = {}
+        self.fig.clf()
+
+        # skip groups without spikes (e.g. empty Artifacts group, or a
+        # group whose clusters were all moved/merged into another group),
+        # so they get no row or column in the grid
+        nonempty_groups = []
+        all_times = []
+        for group in groups:
+            if not len(group.clusters):
+                continue
+            times = np.hstack([c.times for c in group.clusters])
+            if not len(times):
+                continue
+            times.sort()
+            nonempty_groups.append(group)
+            all_times.append(times)
+        groups = nonempty_groups
+
+        n = len(groups)
+        if n < 2:
+            self.clear_plots('Need at least two non-empty groups')
+            return
+
+        # same bins as ComparisonFigure (always 2*lag edges)
+        bins = np.linspace(-lag, lag, 2 * lag)
+
+        side = 60 + self.cell_px * (n - 1)
+        self.setMinimumSize(side, side)
+        grid = GridSpec(n - 1, n - 1, left=.05, right=.99, bottom=.01,
+                        top=.96, wspace=.06, hspace=.06)
+
+        for i in range(n - 1):
+            for j in range(i + 1, n):
+                ax = self.fig.add_subplot(grid[i, j - 1])
+                self.cell_pairs[ax] = (groups[i], groups[j])
+                ax.set_xticks([])
+                ax.set_yticks([])
+                ax.set_xlim((-lag, lag))
+                if i == 0:
+                    ax.set_title(groups[j].name, fontsize=8)
+                if j == i + 1:
+                    ax.set_ylabel(groups[i].name, fontsize=8)
+
+                lags = self._lags(all_times[i], all_times[j])
+                if lags is None:
+                    ax.text(.5, .5, 'no data', ha='center', va='center',
+                            fontsize=7, color='0.5', transform=ax.transAxes)
+                    continue
+
+                hist_data, _ = np.histogram(lags, bins)
+                ax.stairs(hist_data, bins, fill=True, color='b')
+                ax.axvline(0, color='k', linewidth=.5)
+                ax.set_ylim((0, hist_data.max() * 1.15 or 1))
+                ax.text(.97, .95, str(hist_data.max()), ha='right', va='top',
+                        fontsize=6, transform=ax.transAxes)
+
+        self.fig.text(.5, .995, 'All correlograms: lag = time(row group) - '
+                      'time(column group), +-{} ms; '
+                      'click a cell to merge'.format(lag),
+                      ha='center', va='top', fontsize=8)
+        self.draw()
+        logger.debug('All correlograms: %d groups in %.0f ms', n,
+                     (time.time() - t1) * 1000)
