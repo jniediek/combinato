@@ -13,14 +13,17 @@ logger = logging.getLogger(__name__)
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (QMainWindow, QApplication, QListView,
-        QMessageBox, QFileDialog)
+        QMessageBox, QFileDialog, QWidget, QVBoxLayout, QHBoxLayout,
+        QPushButton, QScrollArea, QAction)
 
 from .ui_sorter import Ui_MainWindow
 
 from .sort_widgets import AllGroupsFigure, ComparisonFigure,\
-    GroupOverviewFigure
+    GroupOverviewFigure, AllCorrelogramsFigure
+from .sort_widgets import debug_leak_stats  # LEAK-DEBUG
 from .raster_figure import RasterFigure
 from .backend import Backend
+from .sessions import Sessions
 from .load_joblist import PickJobList, GotoJob
 from .picksession import PickSessionDialog
 from .group_list_model import ClusterDelegate
@@ -28,7 +31,8 @@ from .basics import spikeDist
 
 import numpy as np
 
-from .. import options, TYPE_ART, TYPE_MU, TYPE_SU, TYPE_NO
+from .. import options, TYPE_ART, TYPE_MU, TYPE_SU, TYPE_NO, GROUP_NOCLASS, \
+    GROUP_ART
 
 imageSize = 260
 stylesheet = 'QListView:focus { background-color: rgb(240, 255, 255)}'
@@ -55,6 +59,27 @@ class SpikeSorter(QMainWindow, Ui_MainWindow):
         self.allGroupsLayout.addWidget(self.allGroupsFigure)
         self.groupsComparisonFigure = ComparisonFigure(self.centralwidget)
         self.compareFigureLayout.addWidget(self.groupsComparisonFigure)
+
+        # "All correlograms" tab (Changes.md #3). Added last, because the
+        # rasters tab is enabled/disabled by its index (3) further below.
+        self.allCorrelogramsTab = QWidget()
+        self.allCorrelogramsTab.setObjectName('allCorrelogramsTab')
+        correlogramsLayout = QVBoxLayout(self.allCorrelogramsTab)
+        buttonRow = QHBoxLayout()
+        self.pushButtonAllCorrelograms = QPushButton('Compute correlograms')
+        buttonRow.addWidget(self.pushButtonAllCorrelograms)
+        buttonRow.addStretch()
+        correlogramsLayout.addLayout(buttonRow)
+        self.allCorrelogramsFigure = AllCorrelogramsFigure(self.allCorrelogramsTab)
+        self.allCorrelogramsFigure.merge_callback = \
+            self.merge_from_correlogram
+        correlogramsScroll = QScrollArea()
+        correlogramsScroll.setWidgetResizable(True)
+        correlogramsScroll.setWidget(self.allCorrelogramsFigure)
+        correlogramsLayout.addWidget(correlogramsScroll)
+        self.tabWidget.addTab(self.allCorrelogramsTab, 'All correlograms')
+        self.pushButtonAllCorrelograms.clicked.\
+            connect(self.compute_all_correlograms)
         view = self.listView
         view.setViewMode(QListView.IconMode)
         view.setResizeMode(QListView.Adjust)
@@ -101,6 +126,14 @@ class SpikeSorter(QMainWindow, Ui_MainWindow):
         self.actionMerge_one_unit_groups.triggered.\
             connect(self.action_MergeOnes_triggered)
         self.actionSave_to_Matfile.triggered.connect(self.action_export_triggered)
+
+        # Actions > Revert to automatic sorting (Changes.md #4), created in
+        # code to avoid regenerating ui_sorter.py
+        self.actionRevertToAutomatic = QAction('Revert to automatic sorting',
+                                               self)
+        self.menuGroup.addAction(self.actionRevertToAutomatic)
+        self.actionRevertToAutomatic.triggered.\
+            connect(self.actionRevertToAutomatic_triggered)
 
         if len(arg) > 1:
             self.basedir = os.path.dirname(arg)
@@ -333,8 +366,42 @@ class SpikeSorter(QMainWindow, Ui_MainWindow):
                                             self.backend.sign,
                                             thresholds)
 
+        self.allCorrelogramsFigure.clear_plots()
         self.updateGroupsList()
         self.updateActiveTab()
+        debug_leak_stats('session open')  # LEAK-DEBUG
+
+    def actionRevertToAutomatic_triggered(self):
+        """
+        discard all manual changes and go back to the automatic sorting
+        stored in sort_cat.h5 (groups_orig, types_orig). Only changed in
+        memory; written to the file on File > Save.
+        """
+        if (self.backend is None) or (self.backend.sessions is None):
+            return
+        sorting = self.backend.sorting_manager.sorting
+        root = sorting.h5fid.root
+        if ('groups_orig' not in root) or ('types_orig' not in root):
+            QMessageBox.information(self, 'Revert to automatic sorting',
+                                    'No automatic sorting stored in '
+                                    'this file.')
+            return
+
+        msg = ('Discard all manual changes (merges, moved clusters, new '
+               'groups, labels) and go back to the automatic sorting?\n\n'
+               'The file is only changed when you save.')
+        box = QMessageBox(QMessageBox.Question, 'Revert to automatic sorting',
+                          msg, buttons=(QMessageBox.Ok | QMessageBox.Cancel))
+        box.exec_()
+        if box.result() != QMessageBox.Ok:
+            return
+
+        sorting.groups = root.groups_orig[:]
+        sorting.types = root.types_orig[:]
+        self.backend.sessions = Sessions(self.backend)
+        self.backend.sessions.dirty = True
+        logger.info('Reverted to automatic sorting (not saved yet)')
+        self.update_after_open()
 
     def actionNextJob_triggered(self):
         """
@@ -568,6 +635,45 @@ class SpikeSorter(QMainWindow, Ui_MainWindow):
         group2 = self.backend.sessions.groupsByName[group2name]
 
         self.groupsComparisonFigure.xcorr(group1, group2)
+
+    def compute_all_correlograms(self):
+        """
+        plot correlograms of all groups except Unassigned and groups
+        labelled as artifacts; the general Artifacts group is kept
+        (on button click)
+        """
+        if (self.backend is None) or (self.backend.sessions is None):
+            return
+        groupsById = self.backend.sessions.groupsById
+        groups = [groupsById[gid] for gid in sorted(groupsById.keys())
+                  if gid == GROUP_ART or
+                  (gid != GROUP_NOCLASS and
+                   groupsById[gid].group_type not in (TYPE_ART, TYPE_NO))]
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.allCorrelogramsFigure.plot_all(groups)
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def merge_from_correlogram(self, group1, group2):
+        """
+        merge the two groups of a clicked cell in the "All correlograms"
+        tab (Changes.md #3): the higher-numbered group is merged into the
+        lower-numbered one, Artifacts counts as lowest. The grid is
+        recomputed afterwards.
+        """
+        def rank(group):
+            return (group.groupId != GROUP_ART, group.groupId)
+
+        tgt, src = sorted((group1, group2), key=rank)
+        msg = "Would you like to merge "\
+              "group {} into group {}?".format(src.name, tgt.name)
+        box = QMessageBox(QMessageBox.Question, 'Merging groups', msg,
+                          buttons=(QMessageBox.Ok | QMessageBox.Cancel))
+        box.exec_()
+        if box.result() == QMessageBox.Ok:
+            self.merge_groups(src.groupId, tgt.groupId, mode='by-id')
+            self.compute_all_correlograms()
 
     def actionSave_triggered(self):
         msgBox = QMessageBox()
